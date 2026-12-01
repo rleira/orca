@@ -1,0 +1,91 @@
+name: Pinned macOS build
+
+# Fork-only: builds an unsigned arm64 macOS app from an audited upstream release commit.
+on:
+  push:
+    branches:
+      - 'pinned-build/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pinned-build-${{ github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  AUDITED_COMMIT: d363d41b6f31840b566b9d810ef327acf83331e0
+  ORCA_BACKGROUND_LAUNCH: '1'
+
+jobs:
+  build:
+    if: github.repository != 'stablyai/orca'
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+      # No signing identity: electron-builder falls back to an ad-hoc signature.
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify the source is the audited commit plus this workflow only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$AUDITED_COMMIT"
+          changed="$(git diff --name-only "$AUDITED_COMMIT" HEAD)"
+          test "$changed" = ".github/workflows/pinned-build.yml"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+
+      # Corepack checks pnpm against the sha512 pinned in package.json's packageManager.
+      - name: Setup pnpm through Corepack
+        shell: bash
+        run: |
+          set -euo pipefail
+          corepack enable
+          pnpm --version
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: pnpm install --frozen-lockfile
+
+      # Leave ORCA_BUILD_IDENTITY and ORCA_POSTHOG_WRITE_KEY unset so telemetry compiles out.
+      - name: Build app
+        run: |
+          pnpm run build:desktop:assets
+          pnpm run build:native
+          pnpm run ensure:electron-runtime
+
+      - name: Package unsigned arm64 app
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          export ORCA_BUILD_COMMIT="${AUDITED_COMMIT:0:12}"
+          export ORCA_LOCAL_BUILD_VERSION="${version}-local.$(date +%s).${ORCA_BUILD_COMMIT}"
+          pnpm exec electron-builder --config config/electron-builder.config.cjs --mac zip --arm64 --publish never
+          cd dist
+          shasum -a 256 ./*.zip | tee SHA256SUMS.txt
+
+      - name: Upload app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: orca-pinned-macos-arm64
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
